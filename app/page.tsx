@@ -1,0 +1,843 @@
+'use client';
+
+import { upload } from '@vercel/blob/client';
+import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+
+type AppStatus = {
+  passwordRequired: boolean;
+  authenticated: boolean;
+  blobConfigured: boolean;
+};
+
+type Organization = { id: string; name: string };
+
+type PinterestBoard = { serviceId: string; name: string };
+
+type BufferChannel = {
+  id: string;
+  name: string;
+  displayName: string | null;
+  service: string;
+  type: string;
+  boards: PinterestBoard[];
+};
+
+type ResultItem = {
+  channelId: string;
+  channelName: string;
+  ok: boolean;
+  postId?: string;
+  dueAt?: string | null;
+  message?: string;
+};
+
+type PublishResponse = {
+  assetId: string;
+  results: ResultItem[];
+  successCount: number;
+};
+
+const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
+const MULTIPART_THRESHOLD = 100 * 1024 * 1024;
+const BUFFER_API_KEY_STORAGE_KEY = 'buffer-video-queue:buffer-api-key';
+const YOUTUBE_CATEGORIES = [
+  ['1', 'Film & Animation'], ['2', 'Autos & Vehicles'], ['10', 'Music'], ['15', 'Pets & Animals'],
+  ['17', 'Sports'], ['19', 'Travel & Events'], ['20', 'Gaming'], ['22', 'People & Blogs'],
+  ['23', 'Comedy'], ['24', 'Entertainment'], ['25', 'News & Politics'], ['26', 'Howto & Style'],
+  ['27', 'Education'], ['28', 'Science & Technology'], ['29', 'Nonprofits & Activism'],
+] as const;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} КБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+}
+
+function normalizedService(channel: BufferChannel): string {
+  return channel.service.toLowerCase().replace(/[^a-z]/g, '');
+}
+
+function channelIneligibilityReason(channel: BufferChannel): string | null {
+  const service = normalizedService(channel);
+  const type = channel.type.toLowerCase();
+
+  if (service === 'instagram' && type === 'profile') return 'нужен reminder';
+  if (service === 'facebook' && type === 'group') return 'нужен reminder';
+  if (['google', 'googlebusiness', 'googlebusinessprofile'].includes(service)) return 'видео не поддерживается';
+  if (!['bluesky', 'facebook', 'instagram', 'linkedin', 'mastodon', 'pinterest', 'substack', 'threads', 'tiktok', 'twitter', 'youtube'].includes(service)) {
+    return 'сервис не поддерживается';
+  }
+  if (service === 'pinterest' && channel.boards.length === 0) return 'нет доступных досок';
+  return null;
+}
+
+function formatDueAt(value?: string | null): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+}
+
+async function readJson<T>(response: Response): Promise<T & { error?: string }> {
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
+  if (!response.ok) throw new Error(data.error || `Ошибка HTTP ${response.status}.`);
+  return data;
+}
+
+export default function HomePage() {
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [status, setStatus] = useState<AppStatus | null>(null);
+  const [initializing, setInitializing] = useState(true);
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [bufferApiKey, setBufferApiKey] = useState('');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [connectionError, setConnectionError] = useState('');
+  const [connectingBuffer, setConnectingBuffer] = useState(false);
+
+  const [organizations, setOrganizations] = useState<Organization[]>([]);
+  const [organizationId, setOrganizationId] = useState('');
+  const [channels, setChannels] = useState<BufferChannel[]>([]);
+  const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>([]);
+  const [pinterestBoardIds, setPinterestBoardIds] = useState<Record<string, string>>({});
+  const [youtubeCategoryId, setYoutubeCategoryId] = useState('');
+  const [youtubeVideoType, setYoutubeVideoType] = useState<'short' | 'regularVideo'>('regularVideo');
+  const [loadingOrganizations, setLoadingOrganizations] = useState(false);
+  const [loadingChannels, setLoadingChannels] = useState(false);
+
+  const [file, setFile] = useState<File | null>(null);
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [busyStage, setBusyStage] = useState<'blob' | 'buffer' | null>(null);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [results, setResults] = useState<ResultItem[]>([]);
+  const [assetId, setAssetId] = useState('');
+
+  const selectedChannels = useMemo(
+    () => channels.filter((channel) => selectedChannelIds.includes(channel.id)),
+    [channels, selectedChannelIds],
+  );
+  const eligibleChannels = useMemo(() => channels.filter((channel) => !channelIneligibilityReason(channel)), [channels]);
+  const youtubeSelected = selectedChannels.some((channel) => normalizedService(channel) === 'youtube');
+  const pinterestChannels = selectedChannels.filter((channel) => normalizedService(channel) === 'pinterest');
+  const titleMaxLength = youtubeSelected || pinterestChannels.length > 0 ? 100 : 500;
+  const textMaxLength = Math.min(
+    10_000,
+    youtubeSelected ? 5000 : 10_000,
+    pinterestChannels.length > 0 ? 500 : 10_000,
+  );
+  const descriptionMaxLength = Math.max(0, textMaxLength - title.trim().length - (title.trim() ? 1 : 0));
+  const selectedTextLength = title.trim().length + (title.trim() && description.trim() ? 1 : 0) + description.trim().length;
+  const pinterestBoardsReady = pinterestChannels.every((channel) =>
+    channel.boards.some((board) => board.serviceId === pinterestBoardIds[channel.id]),
+  );
+  const youtubeSettingsReady = !youtubeSelected || Boolean(youtubeCategoryId);
+  const titleFitsChannel = title.trim().length <= titleMaxLength;
+  const textFitsChannel = selectedTextLength <= textMaxLength;
+  const busy = busyStage !== null;
+
+  useEffect(() => {
+    void bootstrap();
+    // Run once when the page opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function bootstrap() {
+    setInitializing(true);
+    setError('');
+    setConnectionError('');
+    setNotice('');
+    try {
+      const currentStatus = await readJson<AppStatus>(await fetch('/api/status', { cache: 'no-store' }));
+      setStatus(currentStatus);
+
+      if (currentStatus.passwordRequired && !currentStatus.authenticated) return;
+
+      const savedApiKey = window.localStorage.getItem(BUFFER_API_KEY_STORAGE_KEY)?.trim() ?? '';
+      setApiKeyInput(savedApiKey);
+      if (savedApiKey) {
+        await loadOrganizations(savedApiKey);
+      } else {
+        setBufferApiKey('');
+        setOrganizations([]);
+        setChannels([]);
+        setSelectedChannelIds([]);
+        setOrganizationId('');
+      }
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Не удалось открыть приложение.');
+    } finally {
+      setInitializing(false);
+    }
+  }
+
+  async function loadOrganizations(apiKey: string): Promise<boolean> {
+    if (!apiKey.trim()) return false;
+    setLoadingOrganizations(true);
+    setConnectionError('');
+    try {
+      const data = await readJson<{ organizations: Organization[] }>(
+        await fetch('/api/organizations', {
+          cache: 'no-store',
+          headers: { 'x-buffer-api-key': apiKey },
+        }),
+      );
+      const list = data.organizations ?? [];
+      try {
+        window.localStorage.setItem(BUFFER_API_KEY_STORAGE_KEY, apiKey);
+      } catch {
+        throw new Error('Не удалось сохранить ключ в localStorage. Проверьте настройки приватности браузера и повторите попытку.');
+      }
+      setBufferApiKey(apiKey);
+      setApiKeyInput('');
+      setOrganizations(list);
+      setChannels([]);
+      setSelectedChannelIds([]);
+      setPinterestBoardIds({});
+
+      if (list.length === 1) {
+        setOrganizationId(list[0].id);
+        await loadChannels(list[0].id, apiKey);
+      } else {
+        setOrganizationId('');
+      }
+      return true;
+    } catch (caught) {
+      setConnectionError(caught instanceof Error ? caught.message : 'Не удалось подключиться к Buffer.');
+      return false;
+    } finally {
+      setLoadingOrganizations(false);
+    }
+  }
+
+  async function loadChannels(id: string, apiKey: string) {
+    if (!id || !apiKey) return;
+    setLoadingChannels(true);
+    setError('');
+    setChannels([]);
+    setSelectedChannelIds([]);
+    setPinterestBoardIds({});
+    try {
+      const query = new URLSearchParams({ organizationId: id });
+      const data = await readJson<{ channels: BufferChannel[] }>(
+        await fetch(`/api/channels?${query.toString()}`, {
+          cache: 'no-store',
+          headers: { 'x-buffer-api-key': apiKey },
+        }),
+      );
+      const list = data.channels ?? [];
+      setChannels(list);
+      setPinterestBoardIds(Object.fromEntries(
+        list
+          .filter((channel) => normalizedService(channel) === 'pinterest' && channel.boards.length === 1)
+          .map((channel) => [channel.id, channel.boards[0].serviceId]),
+      ));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Не удалось загрузить каналы Buffer.');
+    } finally {
+      setLoadingChannels(false);
+    }
+  }
+
+  async function handleConnectBuffer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const apiKey = apiKeyInput.trim();
+    if (!apiKey) {
+      setConnectionError('Вставьте ваш Buffer API key.');
+      return;
+    }
+
+    setConnectingBuffer(true);
+    setConnectionError('');
+    try {
+      await loadOrganizations(apiKey);
+    } finally {
+      setConnectingBuffer(false);
+    }
+  }
+
+  function clearBufferApiKey() {
+    let removalError = '';
+    try {
+      window.localStorage.removeItem(BUFFER_API_KEY_STORAGE_KEY);
+    } catch {
+      removalError = 'Не удалось удалить ключ из localStorage. Удалите его в настройках браузера.';
+    }
+    setBufferApiKey('');
+    setApiKeyInput('');
+    setConnectionError(removalError);
+    setOrganizations([]);
+    setOrganizationId('');
+    setChannels([]);
+    setSelectedChannelIds([]);
+    setPinterestBoardIds({});
+    setResults([]);
+    setAssetId('');
+    setError('');
+    setNotice('');
+  }
+
+  async function handleLogin(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setLoginBusy(true);
+    setLoginError('');
+    try {
+      await readJson<{ ok: boolean }>(
+        await fetch('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: loginPassword }),
+        }),
+      );
+      setLoginPassword('');
+      await bootstrap();
+    } catch (caught) {
+      setLoginError(caught instanceof Error ? caught.message : 'Не удалось войти.');
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    await fetch('/api/logout', { method: 'POST' }).catch(() => undefined);
+    setStatus((current) => current ? { ...current, authenticated: false } : current);
+  }
+
+  function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
+    setError('');
+    setNotice('');
+    setResults([]);
+    const selected = event.target.files?.[0] ?? null;
+    if (!selected) {
+      setFile(null);
+      return;
+    }
+    if (!selected.name.toLowerCase().endsWith('.mp4')) {
+      setFile(null);
+      event.target.value = '';
+      setError('Выберите файл с расширением .mp4.');
+      return;
+    }
+    if (selected.size > MAX_VIDEO_BYTES) {
+      setFile(null);
+      event.target.value = '';
+      setError('Максимальный размер файла в этой версии приложения — 500 МБ.');
+      return;
+    }
+    setFile(selected);
+  }
+
+  function toggleChannel(channelId: string) {
+    if (!selectedChannelIds.includes(channelId) && selectedChannelIds.length >= 20) {
+      setError('За одну отправку можно выбрать не более 20 каналов.');
+      return;
+    }
+    setError('');
+    setSelectedChannelIds((current) =>
+      current.includes(channelId) ? current.filter((id) => id !== channelId) : [...current, channelId],
+    );
+    setResults([]);
+  }
+
+  function selectAllEligible() {
+    setSelectedChannelIds(eligibleChannels.slice(0, 20).map((channel) => channel.id));
+    setError('');
+    setResults([]);
+  }
+
+  function clearSelection() {
+    setSelectedChannelIds([]);
+    setResults([]);
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError('');
+    setNotice('');
+    setResults([]);
+    setAssetId('');
+
+    if (!bufferApiKey) {
+      setError('Сначала подключите свой Buffer API key.');
+      return;
+    }
+    if (!file) {
+      setError('Сначала выберите MP4-файл.');
+      return;
+    }
+    if (!organizationId) {
+      setError('Выберите организацию Buffer.');
+      return;
+    }
+    if (!title.trim() || !description.trim()) {
+      setError('Заполните название и описание.');
+      return;
+    }
+    if (selectedChannelIds.length === 0) {
+      setError('Выберите хотя бы один канал.');
+      return;
+    }
+    if (!titleFitsChannel) {
+      setError(`Для YouTube и Pinterest название не должно превышать ${titleMaxLength} символов.`);
+      return;
+    }
+    if (!textFitsChannel) {
+      setError(`Для выбранных каналов текст публикации не должен превышать ${textMaxLength} символов.`);
+      return;
+    }
+    if (!youtubeSettingsReady) {
+      setError('Для публикации на YouTube выберите категорию видео.');
+      return;
+    }
+    if (!pinterestBoardsReady) {
+      setError('Выберите доску Pinterest для каждого выбранного канала Pinterest.');
+      return;
+    }
+
+    setBusyStage('blob');
+    setUploadProgress(0);
+    try {
+      const pathname = `buffer-uploads/${globalThis.crypto.randomUUID()}.mp4`;
+      const temporaryBlob = await upload(pathname, file, {
+        access: 'private',
+        handleUploadUrl: '/api/blob-upload',
+        contentType: 'video/mp4',
+        multipart: file.size >= MULTIPART_THRESHOLD,
+        headers: { 'x-buffer-api-key': bufferApiKey },
+        onUploadProgress: ({ percentage }) => setUploadProgress(Math.round(percentage)),
+      });
+
+      setBusyStage('buffer');
+      setUploadProgress(100);
+      const response = await fetch('/api/publish', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-buffer-api-key': bufferApiKey,
+        },
+        body: JSON.stringify({
+          organizationId,
+          channelIds: selectedChannelIds,
+          title: title.trim(),
+          description: description.trim(),
+          pathname: temporaryBlob.pathname,
+          fileName: file.name,
+          pinterestBoardIds,
+          youtubeCategoryId,
+          youtubeVideoType,
+        }),
+      });
+      const data = await readJson<PublishResponse>(response);
+      setAssetId(data.assetId);
+      setResults(data.results ?? []);
+      const count = data.successCount ?? 0;
+      if (count === data.results.length) {
+        setNotice(`Готово: пост добавлен в очередь ${count === 1 ? 'выбранного канала' : `для ${count} каналов`}.`);
+      } else if (count > 0) {
+        setNotice(`Частичный успех: добавлено ${count} из ${data.results.length}. Ошибки показаны по каждому каналу.`);
+      } else {
+        setError('Видео загружено в Buffer, но посты не добавлены. См. ошибки по каналам ниже.');
+      }
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Не удалось загрузить или поставить пост в очередь.');
+    } finally {
+      setBusyStage(null);
+      setUploadProgress(0);
+    }
+  }
+
+  if (initializing) {
+    return (
+      <main className="page-shell">
+        <div className="loading-card"><span className="spinner" /> Подключаем Buffer…</div>
+      </main>
+    );
+  }
+
+  if (status?.passwordRequired && !status.authenticated) {
+    return (
+      <main className="page-shell login-shell">
+        <div className="login-card">
+          <div className="brand-mark" aria-hidden="true">B</div>
+          <p className="eyebrow">BUFFER VIDEO QUEUE</p>
+          <h1>Вход в приложение</h1>
+          <p className="muted">Введите пароль доступа, заданный в настройках Vercel.</p>
+          <form className="login-form" onSubmit={handleLogin}>
+            <label htmlFor="login-password">Пароль</label>
+            <input
+              id="login-password"
+              type="password"
+              value={loginPassword}
+              onChange={(event) => setLoginPassword(event.target.value)}
+              autoComplete="current-password"
+              required
+            />
+            {loginError && <div className="alert alert-error" role="alert">{loginError}</div>}
+            <button className="primary-button" type="submit" disabled={loginBusy}>
+              {loginBusy ? 'Проверяем…' : 'Войти'}
+            </button>
+          </form>
+        </div>
+      </main>
+    );
+  }
+
+  const configurationMissing = status && !status.blobConfigured;
+  const canSubmit = Boolean(
+    !busy && bufferApiKey && status?.blobConfigured && file && organizationId &&
+    title.trim() && description.trim() && selectedChannelIds.length > 0 && titleFitsChannel &&
+    textFitsChannel && youtubeSettingsReady && pinterestBoardsReady,
+  );
+
+  return (
+    <main className="page-shell">
+      <header className="topbar">
+        <div className="brand-lockup">
+          <div className="brand-mark" aria-hidden="true">B</div>
+          <div>
+            <p className="eyebrow">BUFFER VIDEO QUEUE</p>
+            <span className="brand-subtitle">Загрузка видео в очередь Buffer</span>
+          </div>
+        </div>
+        {status?.passwordRequired && status.authenticated && (
+          <button className="quiet-button" type="button" onClick={handleLogout}>Выйти</button>
+        )}
+      </header>
+
+      <section className="hero">
+        <div>
+          <p className="eyebrow">ПУБЛИКАЦИЯ ВИДЕО</p>
+          <h1>Одно видео.<br /><span>Нужные каналы.</span></h1>
+          <p className="hero-copy">Выберите MP4, задайте текст и добавьте посты в очередь Buffer для одного или нескольких каналов.</p>
+        </div>
+        <div className="hero-note">
+          <span className="hero-note-icon" aria-hidden="true">↗</span>
+          <div><strong>Не публикуется немедленно</strong><br /><span>Buffer поставит каждый пост в ближайший слот очереди.</span></div>
+        </div>
+      </section>
+
+      {configurationMissing && (
+        <section className="setup-alert" role="status">
+          <div className="setup-alert-icon" aria-hidden="true">!</div>
+          <div>
+            <strong>Нужно завершить настройку Vercel</strong>
+            <ul>
+              {!status?.blobConfigured && <li>Создайте и подключите к проекту приватное Vercel Blob-хранилище с <code>BLOB_READ_WRITE_TOKEN</code>.</li>}
+            </ul>
+          </div>
+        </section>
+      )}
+
+      <section className="buffer-connection-card">
+        <div className="buffer-connection-heading">
+          <div>
+            <p className="eyebrow">ЛИЧНЫЙ ДОСТУП</p>
+            <h2>Подключение Buffer</h2>
+          </div>
+          {bufferApiKey && <span className="connection-badge">подключено</span>}
+        </div>
+        {bufferApiKey ? (
+          <div className="buffer-connected-row">
+            <div className="buffer-connection-copy">
+              <strong>Ваш Buffer подключён</strong>
+              <small>Ключ сохранён в этом браузере, а не в настройках Vercel.</small>
+            </div>
+            <button className="quiet-button" type="button" onClick={clearBufferApiKey} disabled={busy || loadingOrganizations || loadingChannels}>
+              Сменить ключ
+            </button>
+          </div>
+        ) : (
+          <form className="buffer-key-form" onSubmit={handleConnectBuffer}>
+            <label className="field-label" htmlFor="buffer-api-key">Ваш Buffer API key</label>
+            <div className="buffer-key-row">
+              <input
+                id="buffer-api-key"
+                className="text-input"
+                type="password"
+                value={apiKeyInput}
+                onChange={(event) => setApiKeyInput(event.target.value)}
+                autoComplete="off"
+                maxLength={500}
+                placeholder="Вставьте ключ из настроек Buffer"
+                required
+                disabled={connectingBuffer || loadingOrganizations}
+              />
+              <button className="primary-button" type="submit" disabled={connectingBuffer || loadingOrganizations || !apiKeyInput.trim()}>
+                {connectingBuffer || loadingOrganizations ? 'Проверяем…' : 'Подключить'}
+              </button>
+            </div>
+            <p className="field-hint">Ключ проверяется и сохраняется в localStorage этого браузерного профиля; хранилище не шифруется. На опубликованном сайте ключ передаётся серверу по HTTPS для запросов к Buffer, но приложение не сохраняет его на сервере. Не используйте на общем устройстве.</p>
+            {apiKeyInput && (
+              <button className="text-button clear-key-button" type="button" onClick={clearBufferApiKey} disabled={connectingBuffer || loadingOrganizations}>
+                Удалить ключ из этого браузера
+              </button>
+            )}
+          </form>
+        )}
+        {connectionError && <p className="connection-error" role="alert">{connectionError}</p>}
+      </section>
+
+      <form className="composer" onSubmit={handleSubmit}>
+        <div className="composer-heading">
+          <div>
+            <span className="step-number">01</span>
+            <div><h2>Подготовьте пост</h2><p>Укажите MP4 и текст для публикации.</p></div>
+          </div>
+          <span className="format-pill">MP4 · до 500 МБ</span>
+        </div>
+
+        <div className="field-group">
+          <label className="field-label" htmlFor="video-file">Видеофайл</label>
+          <div className={`file-picker ${file ? 'file-picker-selected' : ''}`}>
+            <input
+              ref={fileInput}
+              id="video-file"
+              type="file"
+              accept=".mp4,video/mp4"
+              onChange={handleFileChange}
+              disabled={busy}
+            />
+            {file ? (
+              <div className="file-selected-row">
+                <div className="file-icon" aria-hidden="true">▶</div>
+                <div className="file-details"><strong>{file.name}</strong><span>{formatBytes(file.size)} · MP4</span></div>
+                <button className="quiet-button" type="button" disabled={busy} onClick={() => { setFile(null); if (fileInput.current) fileInput.current.value = ''; }}>Заменить</button>
+              </div>
+            ) : (
+              <label className="file-empty" htmlFor="video-file">
+                <span className="file-icon" aria-hidden="true">↑</span>
+                <span><strong>Выберите MP4-файл</strong><small>Нажмите, чтобы выбрать видео на устройстве</small></span>
+                <span className="browse-label">Обзор</span>
+              </label>
+            )}
+          </div>
+          <p className="field-hint">Временная копия передаётся через приватное Vercel Blob-хранилище и удаляется после загрузки в Buffer.</p>
+        </div>
+
+        <div className="two-columns">
+          <div className="field-group">
+            <label className="field-label" htmlFor="post-title">Название</label>
+            <input
+              id="post-title"
+              className="text-input"
+              type="text"
+              maxLength={titleMaxLength}
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              placeholder="Например: Новая коллекция уже здесь"
+              required
+              disabled={busy}
+            />
+            {titleMaxLength === 100 && <span className="field-hint">Для выбранного YouTube/Pinterest заголовок ограничен 100 символами.</span>}
+          </div>
+          <div className="field-group">
+            <label className="field-label" htmlFor="post-description">Описание</label>
+            <textarea
+              id="post-description"
+              className="text-input text-area"
+              maxLength={descriptionMaxLength}
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+              placeholder="Напишите текст публикации…"
+              required
+              disabled={busy}
+            />
+            <span className={`character-count ${description.length > descriptionMaxLength ? 'character-count-over' : ''}`}>
+              {description.length} / {descriptionMaxLength} символов
+            </span>
+          </div>
+        </div>
+
+        <div className="divider" />
+
+        <div className="composer-heading channels-heading">
+          <div>
+            <span className="step-number">02</span>
+            <div><h2>Выберите каналы</h2><p>Список загружается из вашего аккаунта Buffer.</p></div>
+          </div>
+          <button
+            className="quiet-button"
+            type="button"
+            onClick={() => void loadOrganizations(bufferApiKey)}
+            disabled={busy || loadingOrganizations || !bufferApiKey}
+          >
+            {loadingOrganizations ? 'Обновляем…' : 'Обновить'}
+          </button>
+        </div>
+
+        <div className="field-group org-field">
+          <label className="field-label" htmlFor="organization">Организация Buffer</label>
+          <select
+            id="organization"
+            className="text-input select-input"
+            value={organizationId}
+            onChange={(event) => {
+              const nextId = event.target.value;
+              setOrganizationId(nextId);
+              setChannels([]);
+              setSelectedChannelIds([]);
+              setPinterestBoardIds({});
+              setResults([]);
+              if (nextId) void loadChannels(nextId, bufferApiKey);
+            }}
+            disabled={busy || loadingOrganizations || organizations.length === 0}
+          >
+            <option value="">{organizations.length ? 'Выберите организацию…' : 'Организации не найдены'}</option>
+            {organizations.map((organization) => (
+              <option key={organization.id} value={organization.id}>{organization.name}</option>
+            ))}
+          </select>
+        </div>
+
+        <div className="channel-toolbar">
+          <span>{loadingChannels ? 'Загружаем каналы…' : `${selectedChannelIds.length} выбрано`}</span>
+          <div>
+            <button className="text-button" type="button" onClick={selectAllEligible} disabled={busy || eligibleChannels.length === 0}>Выбрать все</button>
+            <span className="toolbar-separator">·</span>
+            <button className="text-button" type="button" onClick={clearSelection} disabled={busy || selectedChannelIds.length === 0}>Снять выбор</button>
+          </div>
+        </div>
+
+        <div className="channel-list">
+          {!organizationId && !loadingOrganizations && (
+            <div className="empty-state">Сначала выберите организацию Buffer.</div>
+          )}
+          {organizationId && !loadingChannels && channels.length === 0 && (
+            <div className="empty-state">В этой организации пока нет подключённых каналов.</div>
+          )}
+          {channels.map((channel) => {
+            const reason = channelIneligibilityReason(channel);
+            const checked = selectedChannelIds.includes(channel.id);
+            const isPinterest = normalizedService(channel) === 'pinterest';
+            return (
+              <div key={channel.id} className="channel-list-item">
+                <label className={`channel-row ${reason ? 'channel-disabled' : ''} ${checked ? 'channel-checked' : ''}`}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={busy || Boolean(reason)}
+                    onChange={() => toggleChannel(channel.id)}
+                  />
+                  <span className="channel-checkbox" aria-hidden="true">{checked ? '✓' : ''}</span>
+                  <span className="channel-avatar" aria-hidden="true">{(channel.service || channel.name).slice(0, 1).toUpperCase()}</span>
+                  <span className="channel-info"><strong>{channel.displayName || channel.name}</strong><small>{channel.service} · {channel.type}</small></span>
+                  {reason && <span className="channel-warning">{reason}</span>}
+                </label>
+                {checked && isPinterest && (
+                  <div className="channel-extra">
+                    <label htmlFor={`pinterest-board-${channel.id}`}>Доска для видео</label>
+                    <select
+                      id={`pinterest-board-${channel.id}`}
+                      className="text-input select-input"
+                      value={pinterestBoardIds[channel.id] ?? ''}
+                      onChange={(event) => setPinterestBoardIds((current) => ({ ...current, [channel.id]: event.target.value }))}
+                      disabled={busy}
+                    >
+                      <option value="">Выберите доску…</option>
+                      {channel.boards.map((board) => (
+                        <option key={board.serviceId} value={board.serviceId}>{board.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {youtubeSelected && (
+          <div className="youtube-settings">
+            <p className="field-label">Параметры YouTube</p>
+            <div className="youtube-settings-grid">
+              <div>
+                <label className="field-label" htmlFor="youtube-category">Категория видео</label>
+                <select
+                  id="youtube-category"
+                  className="text-input select-input"
+                  value={youtubeCategoryId}
+                  onChange={(event) => setYoutubeCategoryId(event.target.value)}
+                  disabled={busy}
+                  required
+                >
+                  <option value="">Выберите категорию…</option>
+                  {YOUTUBE_CATEGORIES.map(([id, label]) => (
+                    <option key={id} value={id}>{label}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="field-label" htmlFor="youtube-video-type">Формат видео</label>
+                <select
+                  id="youtube-video-type"
+                  className="text-input select-input"
+                  value={youtubeVideoType}
+                  onChange={(event) => setYoutubeVideoType(event.target.value as 'short' | 'regularVideo')}
+                  disabled={busy}
+                >
+                  <option value="regularVideo">Обычное видео</option>
+                  <option value="short">YouTube Shorts</option>
+                </select>
+              </div>
+            </div>
+            <p className="field-hint">Заголовок YouTube берётся из поля «Название». Buffer также получит выбранные категорию и формат.</p>
+          </div>
+        )}
+        <p className="field-hint channel-hint">Видео Instagram Business/Creator добавляется как Reel, а Facebook Page — как видеопост. Instagram personal profile и Facebook Group требуют напоминания; Google Business не поддерживает видео. Для Pinterest выберите доску, для YouTube — категорию и формат.</p>
+
+        {(error || notice) && (
+          <div className={`alert ${error ? 'alert-error' : 'alert-success'}`} role={error ? 'alert' : 'status'}>
+            <span className="alert-mark" aria-hidden="true">{error ? '!' : '✓'}</span>
+            <span>{error || notice}</span>
+          </div>
+        )}
+
+        {busy && (
+          <div className="progress-panel" role="status" aria-live="polite">
+            <div className="progress-topline">
+              <span className="spinner" />
+              <strong>{busyStage === 'blob' ? 'Загружаем видео во временное хранилище…' : 'Передаём видео в Buffer и создаём посты…'}</strong>
+              {busyStage === 'blob' && <span>{uploadProgress}%</span>}
+            </div>
+            {busyStage === 'blob' && <div className="progress-track"><div className="progress-fill" style={{ width: `${uploadProgress}%` }} /></div>}
+            {busyStage === 'buffer' && <p>Для крупных файлов обработка может занять несколько минут. Не закрывайте эту страницу.</p>}
+          </div>
+        )}
+
+        <div className="submit-row">
+          <div className="queue-footnote"><span className="queue-dot" /> Будет создан отдельный пост на каждый выбранный канал</div>
+          <button className="primary-button submit-button" type="submit" disabled={!canSubmit}>
+            {busy ? 'Обрабатываем…' : 'Опубликовать'}
+            {!busy && <span aria-hidden="true">→</span>}
+          </button>
+        </div>
+      </form>
+
+      {results.length > 0 && (
+        <section className="results-card" aria-live="polite">
+          <div className="results-heading">
+            <div><p className="eyebrow">РЕЗУЛЬТАТ</p><h2>Статус по каналам</h2></div>
+            <span className="asset-chip">asset {assetId ? assetId.slice(0, 8) : '—'}</span>
+          </div>
+          <ul className="results-list">
+            {results.map((result) => (
+              <li key={result.channelId} className="result-row">
+                <span className={`result-status ${result.ok ? 'result-ok' : 'result-fail'}`} aria-hidden="true">{result.ok ? '✓' : '!'}</span>
+                <span className="result-copy"><strong>{result.channelName}</strong>{result.ok ? (
+                  <small>{formatDueAt(result.dueAt) ? `Добавлено в очередь · ${formatDueAt(result.dueAt)}` : 'Добавлено в очередь Buffer'}</small>
+                ) : <small className="result-error-text">{result.message || 'Ошибка Buffer API.'}</small>}</span>
+                {result.ok && result.postId && <code className="post-id">{result.postId.slice(0, 8)}</code>}
+              </li>
+            ))}
+          </ul>
+          <p className="field-hint results-footnote">Если запрос оборвался или показал ошибку тайм-аута, сначала проверьте очередь Buffer: часть постов могла уже успеть создаться.</p>
+        </section>
+      )}
+
+      <footer className="page-footer">
+        <span>Buffer Video Queue</span>
+        <span>Buffer API key хранится в этом браузере; Blob-токен остаётся только в настройках Vercel.</span>
+      </footer>
+    </main>
+  );
+}
