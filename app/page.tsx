@@ -2,6 +2,7 @@
 
 import { upload } from '@vercel/blob/client';
 import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { limitsForChannels, validateChannelText } from '@/lib/buffer-limits';
 
 type AppStatus = {
   passwordRequired: boolean;
@@ -20,7 +21,33 @@ type BufferChannel = {
   service: string;
   type: string;
   boards: PinterestBoard[];
+  maxCharacters?: number | null;
+  twitterSubscription?: string | null;
+  isDisconnected?: boolean;
+  isLocked?: boolean;
+  isQueuePaused?: boolean;
 };
+
+type StepStatus = 'idle' | 'active' | 'done' | 'error';
+
+type StepState = {
+  status: StepStatus;
+  progress: number;
+  detail: string;
+};
+
+type Steps = [StepState, StepState, StepState];
+
+const IDLE_STEPS: Steps = [
+  { status: 'idle', progress: 0, detail: 'Видео ещё не выбрано для отправки' },
+  { status: 'idle', progress: 0, detail: 'Ждёт загрузки файла' },
+  { status: 'idle', progress: 0, detail: 'Ждёт, пока Buffer примет видео' },
+];
+
+type PublishEvent =
+  | { type: 'progress'; stage: 'buffer' | 'posts'; progress: number; message?: string; done?: number; total?: number }
+  | { type: 'error'; stage: 'buffer' | 'posts'; error: string }
+  | { type: 'result'; assetId: string; results: ResultItem[]; successCount: number };
 
 type ResultItem = {
   channelId: string;
@@ -31,15 +58,14 @@ type ResultItem = {
   message?: string;
 };
 
-type PublishResponse = {
-  assetId: string;
-  results: ResultItem[];
-  successCount: number;
-};
-
 const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
 const MULTIPART_THRESHOLD = 100 * 1024 * 1024;
 const BUFFER_API_KEY_STORAGE_KEY = 'buffer-video-queue:buffer-api-key';
+const STEP_TITLES = [
+  'Отправлено',
+  'Буфер принял видео',
+  'Опубликовано',
+] as const;
 const YOUTUBE_CATEGORIES = [
   ['1', 'Film & Animation'], ['2', 'Autos & Vehicles'], ['10', 'Music'], ['15', 'Pets & Animals'],
   ['17', 'Sports'], ['19', 'Travel & Events'], ['20', 'Gaming'], ['22', 'People & Blogs'],
@@ -67,6 +93,8 @@ function channelIneligibilityReason(channel: BufferChannel): string | null {
     return 'сервис не поддерживается';
   }
   if (service === 'pinterest' && channel.boards.length === 0) return 'нет доступных досок';
+  if (channel.isDisconnected) return 'канал отключён';
+  if (channel.isLocked) return 'канал заблокирован';
   return null;
 }
 
@@ -110,6 +138,7 @@ export default function HomePage() {
   const [description, setDescription] = useState('');
   const [busyStage, setBusyStage] = useState<'blob' | 'buffer' | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [steps, setSteps] = useState<Steps>(IDLE_STEPS);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [results, setResults] = useState<ResultItem[]>([]);
@@ -122,13 +151,11 @@ export default function HomePage() {
   const eligibleChannels = useMemo(() => channels.filter((channel) => !channelIneligibilityReason(channel)), [channels]);
   const youtubeSelected = selectedChannels.some((channel) => normalizedService(channel) === 'youtube');
   const pinterestChannels = selectedChannels.filter((channel) => normalizedService(channel) === 'pinterest');
-  const titleMaxLength = youtubeSelected || pinterestChannels.length > 0 ? 100 : 500;
-  const textMaxLength = Math.min(
-    10_000,
-    youtubeSelected ? 5000 : 10_000,
-    pinterestChannels.length > 0 ? 500 : 10_000,
-  );
+  const selectedLimits = useMemo(() => limitsForChannels(selectedChannels), [selectedChannels]);
+  const titleMaxLength = selectedLimits.titleLimit;
+  const textMaxLength = selectedLimits.textLimit;
   const descriptionMaxLength = Math.max(0, textMaxLength - title.trim().length - (title.trim() ? 1 : 0));
+  const selectedText = `${title.trim()}\n${description.trim()}`;
   const selectedTextLength = title.trim().length + (title.trim() && description.trim() ? 1 : 0) + description.trim().length;
   const pinterestBoardsReady = pinterestChannels.every((channel) =>
     channel.boards.some((board) => board.serviceId === pinterestBoardIds[channel.id]),
@@ -136,6 +163,11 @@ export default function HomePage() {
   const youtubeSettingsReady = !youtubeSelected || Boolean(youtubeCategoryId);
   const titleFitsChannel = title.trim().length <= titleMaxLength;
   const textFitsChannel = selectedTextLength <= textMaxLength;
+  const channelTextProblems = selectedChannels
+    .map((channel) =>
+      validateChannelText(channel, channel.displayName || channel.name, title.trim(), selectedText),
+    )
+    .filter((problem): problem is string => Boolean(problem));
   const busy = busyStage !== null;
 
   useEffect(() => {
@@ -396,8 +428,18 @@ export default function HomePage() {
       return;
     }
 
+    if (channelTextProblems.length > 0) {
+      setError(`Текст не подходит для выбранных каналов: ${channelTextProblems.join('; ')}.`);
+      return;
+    }
+
     setBusyStage('blob');
     setUploadProgress(0);
+    setSteps([
+      { status: 'active', progress: 0, detail: 'Загружаем MP4 во временное приватное хранилище…' },
+      IDLE_STEPS[1],
+      IDLE_STEPS[2],
+    ]);
     try {
       const pathname = `buffer-uploads/${globalThis.crypto.randomUUID()}.mp4`;
       const temporaryBlob = await upload(pathname, file, {
@@ -406,16 +448,31 @@ export default function HomePage() {
         contentType: 'video/mp4',
         multipart: file.size >= MULTIPART_THRESHOLD,
         headers: { 'x-buffer-api-key': bufferApiKey },
-        onUploadProgress: ({ percentage }) => setUploadProgress(Math.round(percentage)),
+        onUploadProgress: ({ percentage }) => {
+          const value = Math.max(0, Math.min(100, Math.round(percentage)));
+          setUploadProgress(value);
+          setSteps((current) => [
+            { ...current[0], status: 'active', progress: value, detail: `Загрузка файла: ${value}%` },
+            current[1],
+            current[2],
+          ]);
+        },
       });
 
       setBusyStage('buffer');
       setUploadProgress(100);
+      setSteps([
+        { status: 'done', progress: 100, detail: 'Видео отправлено в Buffer' },
+        { status: 'active', progress: 0, detail: 'Buffer скачивает видео…' },
+        IDLE_STEPS[2],
+      ]);
+
       const response = await fetch('/api/publish', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-buffer-api-key': bufferApiKey,
+          Accept: 'application/x-ndjson',
         },
         body: JSON.stringify({
           organizationId,
@@ -429,19 +486,116 @@ export default function HomePage() {
           youtubeVideoType,
         }),
       });
-      const data = await readJson<PublishResponse>(response);
+
+      if (!response.ok || !response.body) {
+        const data = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error || `Ошибка HTTP ${response.status}.`);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let leftover = '';
+      let finalResult: Extract<PublishEvent, { type: 'result' }> | null = null;
+      let streamError: string | null = null;
+
+      const handleLine = (line: string) => {
+        if (!line.trim()) return;
+        let event: PublishEvent;
+        try {
+          event = JSON.parse(line) as PublishEvent;
+        } catch {
+          return;
+        }
+        if (event.type === 'progress') {
+          if (event.stage === 'buffer') {
+            const value = Math.max(0, Math.min(100, Math.round(event.progress)));
+            setSteps((current) => [
+              current[0],
+              {
+                status: value >= 100 ? 'done' : 'active',
+                progress: value,
+                detail: event.message || (value >= 100 ? 'Буфер принял видео' : 'Buffer скачивает видео…'),
+              },
+              value >= 100
+                ? { status: 'active', progress: 0, detail: 'Создаём посты в очереди Buffer…' }
+                : current[2],
+            ]);
+          } else {
+            const value = Math.max(0, Math.min(100, Math.round(event.progress)));
+            setSteps((current) => [
+              current[0],
+              { ...current[1], status: 'done', progress: 100 },
+              {
+                status: value >= 100 ? 'done' : 'active',
+                progress: value,
+                detail: event.message || 'Создаём посты в очереди Buffer…',
+              },
+            ]);
+          }
+        } else if (event.type === 'error') {
+          streamError = event.error;
+          setSteps((current) => {
+            const next: Steps = [...current] as Steps;
+            if (event.stage === 'buffer') {
+              next[1] = { ...next[1], status: 'error', detail: event.error };
+            } else {
+              next[2] = { ...next[2], status: 'error', detail: event.error };
+            }
+            return next;
+          });
+        } else if (event.type === 'result') {
+          finalResult = event;
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        leftover += decoder.decode(value, { stream: true });
+        const lines = leftover.split('\n');
+        leftover = lines.pop() ?? '';
+        for (const line of lines) handleLine(line);
+      }
+      leftover += decoder.decode();
+      if (leftover.trim()) handleLine(leftover);
+
+      if (streamError) throw new Error(streamError);
+      if (!finalResult) throw new Error('Сервер не вернул результат публикации.');
+
+      const data = finalResult as Extract<PublishEvent, { type: 'result' }>;
       setAssetId(data.assetId);
       setResults(data.results ?? []);
       const count = data.successCount ?? 0;
-      if (count === data.results.length) {
+      const total = data.results?.length ?? 0;
+      setSteps((current) => [
+        current[0],
+        { ...current[1], status: 'done', progress: 100 },
+        {
+          status: count > 0 ? 'done' : 'error',
+          progress: 100,
+          detail: count > 0
+            ? `Постов добавлено в очередь: ${count} из ${total}`
+            : 'Посты не добавлены — см. ошибки по каналам',
+        },
+      ]);
+      if (count === total && total > 0) {
         setNotice(`Готово: пост добавлен в очередь ${count === 1 ? 'выбранного канала' : `для ${count} каналов`}.`);
       } else if (count > 0) {
-        setNotice(`Частичный успех: добавлено ${count} из ${data.results.length}. Ошибки показаны по каждому каналу.`);
+        setNotice(`Частичный успех: добавлено ${count} из ${total}. Ошибки показаны по каждому каналу.`);
       } else {
         setError('Видео загружено в Buffer, но посты не добавлены. См. ошибки по каналам ниже.');
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Не удалось загрузить или поставить пост в очередь.');
+      const message = caught instanceof Error ? caught.message : 'Не удалось загрузить или поставить пост в очередь.';
+      setError(message);
+      setSteps((current) => {
+        const next: Steps = [...current] as Steps;
+        const activeIndex = next.findIndex((step) => step.status === 'active');
+        const failedIndex = next.findIndex((step) => step.status === 'error');
+        const index = activeIndex !== -1 ? activeIndex : failedIndex !== -1 ? failedIndex : 1;
+        next[index] = { ...next[index], status: 'error', detail: message };
+        return next;
+      });
     } finally {
       setBusyStage(null);
       setUploadProgress(0);
@@ -488,7 +642,7 @@ export default function HomePage() {
   const canSubmit = Boolean(
     !busy && bufferApiKey && status?.blobConfigured && file && organizationId &&
     title.trim() && description.trim() && selectedChannelIds.length > 0 && titleFitsChannel &&
-    textFitsChannel && youtubeSettingsReady && pinterestBoardsReady,
+    textFitsChannel && youtubeSettingsReady && pinterestBoardsReady && channelTextProblems.length === 0,
   );
 
   return (
@@ -645,10 +799,25 @@ export default function HomePage() {
               disabled={busy}
             />
             <span className={`character-count ${description.length > descriptionMaxLength ? 'character-count-over' : ''}`}>
-              {description.length} / {descriptionMaxLength} символов
+              {selectedTextLength} / {textMaxLength} символов всего
             </span>
           </div>
         </div>
+        {selectedLimits.restrictions.length > 0 && (
+          <div className="limit-box">
+            <strong>Лимиты выбранных каналов</strong>
+            <ul>
+              {selectedLimits.restrictions.map((line) => <li key={line}>{line}</li>)}
+            </ul>
+            {selectedLimits.forbidsAngleBrackets && <p>YouTube не принимает символы &lt; и &gt; в названии и описании.</p>}
+          </div>
+        )}
+        {channelTextProblems.length > 0 && (
+          <div className="alert alert-error" role="alert">
+            <span className="alert-mark" aria-hidden="true">!</span>
+            <span>{channelTextProblems.join('; ')}</span>
+          </div>
+        )}
 
         <div className="divider" />
 
@@ -792,15 +961,36 @@ export default function HomePage() {
           </div>
         )}
 
-        {busy && (
-          <div className="progress-panel" role="status" aria-live="polite">
-            <div className="progress-topline">
-              <span className="spinner" />
-              <strong>{busyStage === 'blob' ? 'Загружаем видео во временное хранилище…' : 'Передаём видео в Buffer и создаём посты…'}</strong>
-              {busyStage === 'blob' && <span>{uploadProgress}%</span>}
+        {steps.some((step) => step.status !== 'idle') && (
+          <div className="pipeline" role="status" aria-live="polite">
+            <div className="pipeline-head">
+              <strong>{busy ? 'Ход публикации' : 'Публикация завершена'}</strong>
+              <span className="pipeline-total">
+                {Math.round(steps.reduce((sum, step) => sum + step.progress, 0) / steps.length)}%
+              </span>
             </div>
-            {busyStage === 'blob' && <div className="progress-track"><div className="progress-fill" style={{ width: `${uploadProgress}%` }} /></div>}
-            {busyStage === 'buffer' && <p>Для крупных файлов обработка может занять несколько минут. Не закрывайте эту страницу.</p>}
+            <ol className="pipeline-list">
+              {steps.map((step, index) => (
+                <li key={STEP_TITLES[index]} className={`pipeline-step pipeline-${step.status}`}>
+                  <div className="pipeline-step-top">
+                    <span className="pipeline-marker" aria-hidden="true">
+                      {step.status === 'done' ? '✓' : step.status === 'error' ? '!' : index + 1}
+                    </span>
+                    <div className="pipeline-step-copy">
+                      <strong>{STEP_TITLES[index]}</strong>
+                      <small>{step.detail}</small>
+                    </div>
+                    <span className="pipeline-percent">{step.progress}%</span>
+                  </div>
+                  <div className="pipeline-track">
+                    <div className="pipeline-fill" style={{ width: `${step.progress}%` }} />
+                  </div>
+                </li>
+              ))}
+            </ol>
+            {busy && (
+              <p className="pipeline-note">Не закрывайте страницу: для больших файлов Buffer обрабатывает видео до нескольких минут.</p>
+            )}
           </div>
         )}
 

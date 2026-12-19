@@ -21,20 +21,35 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Check Vercel secrets
+        id: check
+        run: |
+          if [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Vercel deploy skipped: repository secrets VERCEL_TOKEN, VERCEL_ORG_ID and VERCEL_PROJECT_ID are not set. If the project is connected to Vercel through the Git integration, it deploys without this workflow."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Node.js
+        if: steps.check.outputs.configured == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
 
       - name: Install dependencies
+        if: steps.check.outputs.configured == 'true'
         run: npm ci
 
       - name: Pull Vercel project settings and environment
+        if: steps.check.outputs.configured == 'true'
         run: npx --yes vercel@latest pull --yes --environment=production --token="$VERCEL_TOKEN"
 
       - name: Build for production
+        if: steps.check.outputs.configured == 'true'
         run: npx --yes vercel@latest build --prod --token="$VERCEL_TOKEN"
 
       - name: Deploy to Vercel
+        if: steps.check.outputs.configured == 'true'
         run: npx --yes vercel@latest deploy --prebuilt --prod --token="$VERCEL_TOKEN"

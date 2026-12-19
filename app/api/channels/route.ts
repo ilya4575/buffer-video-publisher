@@ -11,7 +11,14 @@ type BufferChannelResponse = {
   displayName: string | null;
   service: string;
   type: string;
-  metadata: { boards?: PinterestBoard[] } | null;
+  isDisconnected?: boolean;
+  isLocked?: boolean;
+  isQueuePaused?: boolean;
+  metadata: {
+    boards?: PinterestBoard[];
+    maxCharacters?: number | null;
+    subscriptionType?: string | null;
+  } | null;
 };
 
 export async function GET(request: Request) {
@@ -38,6 +45,9 @@ export async function GET(request: Request) {
         displayName
         service
         type
+        isDisconnected
+        isLocked
+        isQueuePaused
         metadata {
           ... on PinterestMetadata {
             boards {
@@ -45,16 +55,29 @@ export async function GET(request: Request) {
               name
             }
           }
+          ... on MastodonMetadata {
+            maxCharacters
+          }
+          ... on TwitterMetadata {
+            subscriptionType
+          }
         }
       }
     }
   `;
 
   try {
-    const data = await bufferGraphQL<{ channels: BufferChannelResponse[] }>(query, apiKey);
+    const data = await bufferGraphQL<{ channels: BufferChannelResponse[] }>(query, apiKey, undefined, {
+      timeoutMs: 25_000,
+    });
     const channels = (data.channels ?? []).map(({ metadata, ...channel }) => ({
       ...channel,
       boards: metadata?.boards ?? [],
+      maxCharacters: metadata?.maxCharacters ?? null,
+      twitterSubscription: metadata?.subscriptionType ?? null,
+      isDisconnected: Boolean(channel.isDisconnected),
+      isLocked: Boolean(channel.isLocked),
+      isQueuePaused: Boolean(channel.isQueuePaused),
     }));
 
     return Response.json(

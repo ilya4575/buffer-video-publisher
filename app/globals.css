@@ -388,6 +388,37 @@ button:disabled { cursor: not-allowed; }
 .spinner { display: inline-block; flex: 0 0 15px; width: 15px; height: 15px; border: 2px solid #c8dfd2; border-top-color: #26845f; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* Pipeline: three labelled stages with a progress bar each. */
+.pipeline { margin-top: 18px; padding: 15px 15px 13px; border: 1px solid #e0eee6; border-radius: 12px; background: #f8fcf9; }
+.pipeline-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+.pipeline-head strong { color: #2b4a3f; font-size: 12px; }
+.pipeline-total { color: #1e7a58; font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.pipeline-list { display: grid; gap: 11px; margin: 10px 0 0; padding: 0; list-style: none; }
+.pipeline-step { padding: 10px 11px; border: 1px solid #e7f0ea; border-radius: 10px; background: #fff; }
+.pipeline-step-top { display: flex; align-items: center; gap: 10px; }
+.pipeline-marker { display: grid; place-items: center; flex: 0 0 24px; width: 24px; height: 24px; border-radius: 50%; background: #eef5f1; color: #7c9188; font-size: 11px; font-weight: 800; }
+.pipeline-step-copy { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 3px; }
+.pipeline-step-copy strong { color: #2c4a40; font-size: 11px; }
+.pipeline-step-copy small { color: #7e9087; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
+.pipeline-percent { color: #3b8a67; font-size: 11px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.pipeline-track { overflow: hidden; height: 5px; margin-top: 9px; border-radius: 99px; background: #e6f0e9; }
+.pipeline-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #5fc18a, #17805b); transition: width .25s ease; }
+.pipeline-active { border-color: #bfe0ce; box-shadow: 0 0 0 3px rgba(40, 135, 99, .07); }
+.pipeline-active .pipeline-marker { background: #e2f4ea; color: #1e7a58; }
+.pipeline-done .pipeline-marker { background: #e2f5e9; color: #258257; }
+.pipeline-done .pipeline-fill { background: linear-gradient(90deg, #43a878, #147152); }
+.pipeline-error { border-color: #f2d1cc; background: #fffaf9; }
+.pipeline-error .pipeline-marker { background: #ffebe7; color: #ae4c43; }
+.pipeline-error .pipeline-percent { color: #a04a45; }
+.pipeline-error .pipeline-fill { background: linear-gradient(90deg, #e28d84, #b65a51); }
+.pipeline-note { margin: 11px 0 0; color: #82938a; font-size: 10px; line-height: 1.5; }
+
+/* Per-channel character-limit helper under the text fields. */
+.limit-box { margin: 14px 0 0; padding: 11px 13px; border: 1px solid #e3eef0; border-radius: 10px; background: #f6fbfc; }
+.limit-box strong { display: block; margin-bottom: 4px; color: #31555d; font-size: 10px; }
+.limit-box ul { margin: 0; padding-left: 16px; color: #5d7f86; font-size: 10px; line-height: 1.55; }
+.limit-box p { margin: 6px 0 0; color: #5d7f86; font-size: 10px; line-height: 1.5; }
+
 .results-card { margin-top: 18px; padding: 23px 25px 17px; }
 .results-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 13px; }
 .results-heading h2 { margin-top: 4px; }

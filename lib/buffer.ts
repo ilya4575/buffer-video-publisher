@@ -18,6 +18,11 @@ export class BufferApiError extends Error {
   }
 }
 
+export type BufferRequestOptions = {
+  /** Abort the request after this many milliseconds. */
+  timeoutMs?: number;
+};
+
 export function getBufferApiKey(request: Request): string | null {
   const apiKey = request.headers.get(BUFFER_API_KEY_HEADER)?.trim();
   if (!apiKey || apiKey.length > 500) return null;
@@ -28,6 +33,7 @@ export async function bufferGraphQL<T>(
   query: string,
   apiKey: string,
   variables?: Record<string, unknown>,
+  options: BufferRequestOptions = {},
 ): Promise<T> {
   if (!apiKey.trim()) {
     throw new BufferApiError('Введите ваш Buffer API key на сайте.');
@@ -44,9 +50,15 @@ export async function bufferGraphQL<T>(
       },
       body: JSON.stringify({ query, ...(variables ? { variables } : {}) }),
       cache: 'no-store',
+      signal: options.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined,
     });
-  } catch {
-    throw new BufferApiError('Не удалось связаться с Buffer API. Проверьте соединение и повторите попытку.');
+  } catch (error) {
+    const timedOut = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    throw new BufferApiError(
+      timedOut
+        ? 'Buffer API не ответил вовремя. Повторите попытку.'
+        : 'Не удалось связаться с Buffer API. Проверьте соединение и повторите попытку.',
+    );
   }
 
   let payload: GraphQLResponse<T> | null = null;
