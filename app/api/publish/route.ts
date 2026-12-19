@@ -61,7 +61,32 @@ type PublishBody = {
   pinterestBoardIds?: unknown;
   youtubeCategoryId?: unknown;
   youtubeVideoType?: unknown;
+  scheduleMode?: unknown;
+  dueAt?: unknown;
 };
+
+type ScheduleMode = 'now' | 'queue' | 'custom';
+
+type ParsedSchedule = {
+  mode?: ScheduleMode;
+  /** ISO timestamp in UTC, only for custom mode. */
+  dueAt?: string;
+  error?: string;
+};
+
+function parseSchedule(rawMode: unknown, rawDueAt: unknown): ParsedSchedule {
+  const requested = typeof rawMode === 'string' && rawMode ? rawMode : 'queue';
+  if (requested === 'now' || requested === 'queue') return { mode: requested };
+  if (requested !== 'custom') return { error: 'Неизвестный режим публикации.' };
+  const value = typeof rawDueAt === 'string' ? rawDueAt.trim() : '';
+  if (!value) return { error: 'Укажите дату и время публикации.' };
+  const when = new Date(value);
+  if (Number.isNaN(when.getTime())) return { error: 'Некорректная дата и время публикации.' };
+  if (when.getTime() <= Date.now() + 60_000) {
+    return { error: 'Время публикации должно быть минимум на минуту в будущем. Выберите «Сейчас» или более позднее время.' };
+  }
+  return { mode: 'custom', dueAt: when.toISOString() };
+}
 
 type ChannelResult = {
   channelId: string;
@@ -265,8 +290,11 @@ export async function POST(request: Request) {
   const youtubeCategoryId = typeof body.youtubeCategoryId === 'string' ? body.youtubeCategoryId : '';
   const youtubeVideoType = typeof body.youtubeVideoType === 'string' ? body.youtubeVideoType : '';
   const text = `${title}\n${description}`;
+  const schedule = parseSchedule(body.scheduleMode, body.dueAt);
 
   if (!organizationId) return responseError('Выберите организацию Buffer.', 400);
+  if (!schedule) return responseError('Укажите время публикации: сейчас, в очередь или конкретные дату и время.', 400);
+  if (schedule.error) return responseError(schedule.error, 400);
   if (!pathname || !ALLOWED_PATH.test(pathname)) return responseError('Временный MP4-файл не найден. Загрузите его ещё раз.', 400);
   if (!originalFileName.toLowerCase().endsWith('.mp4')) return responseError('Нужен файл с расширением .mp4.', 400);
   if (!title || !description) return responseError('Заполните название и описание.', 400);
@@ -443,6 +471,7 @@ export async function POST(request: Request) {
                 post {
                   id
                   dueAt
+                  status
                 }
               }
               ... on MutationError {
@@ -460,16 +489,19 @@ export async function POST(request: Request) {
             progress: Math.round((index / chosenChannels.length) * 100),
             done: index,
             total: chosenChannels.length,
-            message: `Создаём пост: ${channel.displayName || channel.name}`,
+            message: schedule.mode === 'now'
+              ? `Публикуем сейчас: ${channel.displayName || channel.name}`
+              : `Создаём пост: ${channel.displayName || channel.name}`,
           });
           try {
             const input: Record<string, unknown> = {
               channelId: channel.id,
               text,
               schedulingType: 'automatic',
-              mode: 'addToQueue',
+              mode: schedule.mode === 'now' ? 'shareNow' : schedule.mode === 'custom' ? 'customScheduled' : 'addToQueue',
               assets: [{ video: { id: asset.id } }],
             };
+            if (schedule.mode === 'custom' && schedule.dueAt) input.dueAt = schedule.dueAt;
             const metadata = metadataForChannel(
               channel,
               title,
@@ -481,7 +513,7 @@ export async function POST(request: Request) {
 
             const data = await bufferGraphQL<{
               createPost: {
-                post?: { id: string; dueAt: string | null };
+                post?: { id: string; dueAt: string | null; status?: string | null };
                 message?: string;
               };
             }>(createPostMutation, apiKey, { input }, { timeoutMs: 30_000 });

@@ -104,6 +104,12 @@ function formatDueAt(value?: string | null): string | null {
   return new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'short' }).format(date);
 }
 
+/** Value for <input type="datetime-local"> in the device's own time zone. */
+function toLocalDateTimeInput(date: Date): string {
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 async function readJson<T>(response: Response): Promise<T & { error?: string }> {
   const data = (await response.json().catch(() => ({}))) as T & { error?: string };
   if (!response.ok) throw new Error(data.error || `Ошибка HTTP ${response.status}.`);
@@ -129,6 +135,8 @@ export default function HomePage() {
   const [pinterestBoardIds, setPinterestBoardIds] = useState<Record<string, string>>({});
   const [youtubeCategoryId, setYoutubeCategoryId] = useState('');
   const [youtubeVideoType, setYoutubeVideoType] = useState<'short' | 'regularVideo'>('regularVideo');
+  const [scheduleMode, setScheduleMode] = useState<'now' | 'queue' | 'custom'>('queue');
+  const [customDueAt, setCustomDueAt] = useState('');
   const [loadingOrganizations, setLoadingOrganizations] = useState(false);
   const [loadingChannels, setLoadingChannels] = useState(false);
 
@@ -167,6 +175,10 @@ export default function HomePage() {
       validateChannelText(channel, channel.displayName || channel.name, title.trim(), selectedText),
     )
     .filter((problem): problem is string => Boolean(problem));
+  const customDueDate = customDueAt ? new Date(customDueAt) : null;
+  const customDueValid = Boolean(customDueDate && !Number.isNaN(customDueDate.getTime()) && customDueDate.getTime() > Date.now() + 60_000);
+  const customDueMin = toLocalDateTimeInput(new Date(Date.now() + 2 * 60_000));
+  const scheduleReady = scheduleMode !== 'custom' || customDueValid;
   const busy = busyStage !== null;
 
   useEffect(() => {
@@ -431,6 +443,10 @@ export default function HomePage() {
       setError(`Текст не подходит для выбранных каналов: ${channelTextProblems.join('; ')}.`);
       return;
     }
+    if (scheduleMode === 'custom' && !customDueValid) {
+      setError('Укажите дату и время публикации минимум на минуту вперёд.');
+      return;
+    }
 
     setBusyStage('blob');
     setUploadProgress(0);
@@ -504,6 +520,8 @@ export default function HomePage() {
           pinterestBoardIds,
           youtubeCategoryId,
           youtubeVideoType,
+          scheduleMode,
+          dueAt: scheduleMode === 'custom' && customDueDate ? customDueDate.toISOString() : undefined,
         }),
       });
 
@@ -599,7 +617,12 @@ export default function HomePage() {
         },
       ]);
       if (count === total && total > 0) {
-        setNotice(`Готово: пост добавлен в очередь ${count === 1 ? 'выбранного канала' : `для ${count} каналов`}.`);
+        const doneText = scheduleMode === 'now'
+          ? 'Готово: пост отправлен на публикацию сейчас.'
+          : scheduleMode === 'custom'
+            ? `Готово: пост запланирован на ${formatDueAt(customDueDate?.toISOString()) ?? 'выбранное время'}.`
+            : `Готово: пост добавлен в очередь ${count === 1 ? 'выбранного канала' : `для ${count} каналов`}.`;
+        setNotice(doneText);
       } else if (count > 0) {
         setNotice(`Частичный успех: добавлено ${count} из ${total}. Ошибки показаны по каждому каналу.`);
       } else {
@@ -662,7 +685,8 @@ export default function HomePage() {
   const canSubmit = Boolean(
     !busy && bufferApiKey && status?.blobConfigured && file && organizationId &&
     title.trim() && description.trim() && selectedChannelIds.length > 0 && titleFitsChannel &&
-    textFitsChannel && youtubeSettingsReady && pinterestBoardsReady && channelTextProblems.length === 0,
+    textFitsChannel && youtubeSettingsReady && pinterestBoardsReady && channelTextProblems.length === 0 &&
+    scheduleReady,
   );
 
   return (
@@ -688,7 +712,7 @@ export default function HomePage() {
         </div>
         <div className="hero-note">
           <span className="hero-note-icon" aria-hidden="true">↗</span>
-          <div><strong>Не публикуется немедленно</strong><br /><span>Buffer поставит каждый пост в ближайший слот очереди.</span></div>
+          <div><strong>Вы сами выбираете время</strong><br /><span>Опубликовать сразу, поставить в очередь или назначить дату и время.</span></div>
         </div>
       </section>
 
@@ -974,6 +998,82 @@ export default function HomePage() {
         )}
         <p className="field-hint channel-hint">Видео Instagram Business/Creator добавляется как Reel, а Facebook Page — как видеопост. Instagram personal profile и Facebook Group требуют напоминания; Google Business не поддерживает видео. Для Pinterest выберите доску, для YouTube — категорию и формат.</p>
 
+        <div className="divider" />
+
+        <div className="composer-heading">
+          <div>
+            <span className="step-number">03</span>
+            <div><h2>Когда опубликовать</h2><p>Сразу, в ближайший слот очереди или в заданное время.</p></div>
+          </div>
+        </div>
+
+        <div className="schedule-options" role="radiogroup" aria-label="Время публикации">
+          <label className={`schedule-option ${scheduleMode === 'now' ? 'schedule-option-active' : ''}`}>
+            <input
+              type="radio"
+              name="schedule-mode"
+              value="now"
+              checked={scheduleMode === 'now'}
+              onChange={() => setScheduleMode('now')}
+              disabled={busy}
+            />
+            <span className="schedule-option-copy">
+              <strong>Сейчас</strong>
+              <small>Buffer отправит пост сразу, не дожидаясь слота очереди</small>
+            </span>
+          </label>
+          <label className={`schedule-option ${scheduleMode === 'queue' ? 'schedule-option-active' : ''}`}>
+            <input
+              type="radio"
+              name="schedule-mode"
+              value="queue"
+              checked={scheduleMode === 'queue'}
+              onChange={() => setScheduleMode('queue')}
+              disabled={busy}
+            />
+            <span className="schedule-option-copy">
+              <strong>В очередь</strong>
+              <small>Ближайший свободный слот по расписанию канала</small>
+            </span>
+          </label>
+          <label className={`schedule-option ${scheduleMode === 'custom' ? 'schedule-option-active' : ''}`}>
+            <input
+              type="radio"
+              name="schedule-mode"
+              value="custom"
+              checked={scheduleMode === 'custom'}
+              onChange={() => setScheduleMode('custom')}
+              disabled={busy}
+            />
+            <span className="schedule-option-copy">
+              <strong>В своё время</strong>
+              <small>Конкретные дата и время публикации</small>
+            </span>
+          </label>
+        </div>
+
+        {scheduleMode === 'custom' && (
+          <div className="schedule-datetime">
+            <label className="field-label" htmlFor="custom-due-at">Дата и время публикации (ваше местное время)</label>
+            <input
+              id="custom-due-at"
+              className="text-input"
+              type="datetime-local"
+              value={customDueAt}
+              min={customDueMin}
+              onChange={(event) => setCustomDueAt(event.target.value)}
+              disabled={busy}
+              required
+            />
+            {customDueAt && !customDueValid && (
+              <p className="field-hint schedule-error">Время должно быть минимум на минуту в будущем.</p>
+            )}
+            {customDueValid && customDueDate && (
+              <p className="field-hint">Пост выйдет {formatDueAt(customDueDate.toISOString())} по времени устройства.</p>
+            )}
+          </div>
+        )}
+
         {(error || notice) && (
           <div className={`alert ${error ? 'alert-error' : 'alert-success'}`} role={error ? 'alert' : 'status'}>
             <span className="alert-mark" aria-hidden="true">{error ? '!' : '✓'}</span>
@@ -1017,7 +1117,13 @@ export default function HomePage() {
         <div className="submit-row">
           <div className="queue-footnote"><span className="queue-dot" /> Будет создан отдельный пост на каждый выбранный канал</div>
           <button className="primary-button submit-button" type="submit" disabled={!canSubmit}>
-            {busy ? 'Обрабатываем…' : 'Опубликовать'}
+            {busy
+              ? 'Обрабатываем…'
+              : scheduleMode === 'now'
+                ? 'Опубликовать сейчас'
+                : scheduleMode === 'custom'
+                  ? 'Запланировать'
+                  : 'В очередь'}
             {!busy && <span aria-hidden="true">→</span>}
           </button>
         </div>
@@ -1034,7 +1140,11 @@ export default function HomePage() {
               <li key={result.channelId} className="result-row">
                 <span className={`result-status ${result.ok ? 'result-ok' : 'result-fail'}`} aria-hidden="true">{result.ok ? '✓' : '!'}</span>
                 <span className="result-copy"><strong>{result.channelName}</strong>{result.ok ? (
-                  <small>{formatDueAt(result.dueAt) ? `Добавлено в очередь · ${formatDueAt(result.dueAt)}` : 'Добавлено в очередь Buffer'}</small>
+                  <small>{scheduleMode === 'now'
+                    ? 'Отправлено на публикацию сейчас'
+                    : scheduleMode === 'custom'
+                      ? (formatDueAt(result.dueAt) ? `Запланировано на ${formatDueAt(result.dueAt)}` : 'Запланировано в Buffer')
+                      : (formatDueAt(result.dueAt) ? `Добавлено в очередь · ${formatDueAt(result.dueAt)}` : 'Добавлено в очередь Buffer')}</small>
                 ) : <small className="result-error-text">{result.message || 'Ошибка Buffer API.'}</small>}</span>
                 {result.ok && result.postId && <code className="post-id">{result.postId.slice(0, 8)}</code>}
               </li>

@@ -484,3 +484,27 @@ button:disabled { cursor: not-allowed; }
   .channel-toolbar > div { flex-wrap: wrap; justify-content: flex-end; }
   .file-empty, .file-selected-row { padding-inline: 11px; }
 }
+
+/* Schedule mode picker (step 03). */
+.schedule-options { display: grid; gap: 9px; margin-top: 14px; }
+.schedule-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 13px;
+  border: 1px solid #e3ede7;
+  border-radius: 12px;
+  background: #fff;
+  cursor: pointer;
+  transition: border-color .14s ease, background .14s ease, box-shadow .14s ease;
+}
+.schedule-option:hover { border-color: #cfe2d6; background: #f9fcfb; }
+.schedule-option input { margin-top: 2px; accent-color: #1a7a56; }
+.schedule-option-copy { display: flex; flex-direction: column; gap: 3px; }
+.schedule-option-copy strong { color: #2b4a3f; font-size: 11px; }
+.schedule-option-copy small { color: #7e9087; font-size: 10px; line-height: 1.45; }
+.schedule-option-active { border-color: #8fc8ab; background: #f3faf6; box-shadow: 0 0 0 3px rgba(40, 135, 99, .08); }
+.schedule-option-active .schedule-option-copy strong { color: #1a5d43; }
+.schedule-datetime { display: grid; gap: 7px; margin-top: 12px; padding: 13px; border: 1px solid #e4eee8; border-radius: 12px; background: #f8fcf9; }
+.schedule-datetime .field-hint { margin: 0; }
+.schedule-error { color: #a04a45 !important; font-weight: 700; }
