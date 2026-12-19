@@ -1,8 +1,8 @@
 'use client';
 
-import { upload } from '@vercel/blob/client';
 import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { limitsForChannels, validateChannelText } from '@/lib/buffer-limits';
+import { uploadFileToPresignedUrl } from '@/lib/upload-client';
 
 type AppStatus = {
   passwordRequired: boolean;
@@ -59,7 +59,6 @@ type ResultItem = {
 };
 
 const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
-const MULTIPART_THRESHOLD = 100 * 1024 * 1024;
 const BUFFER_API_KEY_STORAGE_KEY = 'buffer-video-queue:buffer-api-key';
 const STEP_TITLES = [
   'Отправлено',
@@ -442,14 +441,34 @@ export default function HomePage() {
     ]);
     try {
       const pathname = `buffer-uploads/${globalThis.crypto.randomUUID()}.mp4`;
-      const temporaryBlob = await upload(pathname, file, {
-        access: 'private',
-        handleUploadUrl: '/api/blob-upload',
+      setSteps((current) => [
+        { ...current[0], status: 'active', progress: 0, detail: 'Получаем разрешение на загрузку в хранилище…' },
+        current[1],
+        current[2],
+      ]);
+      const uploadTicket = await readJson<{ presignedUrl: string; pathname: string }>(
+        await fetch('/api/blob-upload', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-buffer-api-key': bufferApiKey,
+          },
+          body: JSON.stringify({ pathname }),
+        }),
+      );
+      if (!uploadTicket.presignedUrl) throw new Error('Сервер не вернул ссылку для загрузки видео.');
+
+      let lastPercent = -1;
+      let lastShownAt = 0;
+      await uploadFileToPresignedUrl(uploadTicket.presignedUrl, file, {
         contentType: 'video/mp4',
-        multipart: file.size >= MULTIPART_THRESHOLD,
-        headers: { 'x-buffer-api-key': bufferApiKey },
-        onUploadProgress: ({ percentage }) => {
-          const value = Math.max(0, Math.min(100, Math.round(percentage)));
+        onProgress: (loaded, total) => {
+          const value = total > 0 ? Math.max(0, Math.min(100, Math.floor((loaded / total) * 100))) : 0;
+          const now = Date.now();
+          // Re-render at most ~4 times a second, and always show the first and final value.
+          if (value === lastPercent && now - lastShownAt < 250) return;
+          lastPercent = value;
+          lastShownAt = now;
           setUploadProgress(value);
           setSteps((current) => [
             { ...current[0], status: 'active', progress: value, detail: `Загрузка файла: ${value}%` },
@@ -458,6 +477,7 @@ export default function HomePage() {
           ]);
         },
       });
+      const temporaryBlob = { pathname: uploadTicket.pathname || pathname };
 
       setBusyStage('buffer');
       setUploadProgress(100);

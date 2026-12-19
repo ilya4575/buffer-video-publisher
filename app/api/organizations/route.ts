@@ -24,7 +24,7 @@ export async function GET(request: Request) {
           }
         }
       }
-    `, apiKey);
+    `, apiKey, undefined, { timeoutMs: 15_000 });
 
     return Response.json(
       { organizations: data.account.organizations ?? [] },
